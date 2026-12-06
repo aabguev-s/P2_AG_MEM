@@ -1,0 +1,8 @@
+.env
+agmem.db
+imagenes/
+__pycache__/
+
+testing_ig
+*.pyc
+.pytest_cache/

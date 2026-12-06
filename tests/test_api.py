@@ -1,0 +1,201 @@
+"""Pruebas HTTP de los endpoints FastAPI de AG-MEM (cumplimiento con Guía de Integración AG-ORQ)."""
+import unittest
+
+from fastapi.testclient import TestClient
+
+from ag_mem import db as bd
+from ag_mem.api import create_app
+from ag_mem.errors import IGError
+from ag_mem.schemas import (
+    AnalisisEditorialLLM,
+    EvidenciaRecomendacion,
+    PublicacionAnalizada,
+    RecomendacionEditorial,
+    TemaEvitar,
+)
+from tests.test_pipeline import FakeAnalyzer, _insertar_post
+
+
+class TestAGMemAPI(unittest.TestCase):
+    def setUp(self):
+        self.db = bd.abrir_db(":memory:")
+
+    def tearDown(self):
+        self.db.close()
+
+    def test_health_endpoint_returns_200_ok(self):
+        app = create_app(db_factory=lambda: self.db)
+        client = TestClient(app)
+
+        r = client.get("/health")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["agent_id"], "AG-MEM")
+        self.assertEqual(body["database"], "ok")
+
+    def test_invoke_endpoint_matches_ag_orq_contract(self):
+        for i in range(1, 4):
+            _insertar_post(
+                self.db,
+                media_id=f"POST-{i}",
+                fecha=f"2026-11-0{i}T12:00:00+0000",
+                formato="FEED",
+                caption=f"Post {i} #promo",
+                hashtags=["#promo"],
+                metricas={"reach": 500 * i, "likes": 25 * i, "total_interactions": 40 * i},
+            )
+
+        analisis_mock = AnalisisEditorialLLM(
+            estado_evidencia="suficiente",
+            resumen_editorial="3 publicaciones recientes con foco promocional.",
+            historial_relevante=[
+                PublicacionAnalizada(
+                    media_id=f"POST-{i}",
+                    fecha=f"2026-11-0{i}T12:00:00+0000",
+                    tema=f"Promo {i}",
+                    formato="FEED",
+                    resumen_contenido=f"Detalle {i}",
+                    hashtags=["#promo"],
+                    metricas_resumen=f"reach={500 * i}",
+                )
+                for i in range(3, 0, -1)
+            ],
+            temas_a_evitar=[
+                TemaEvitar(tema="Promo directa", motivo="Repetido 3 veces", evidencia_media_ids=["POST-3"])
+            ],
+            hashtags_saturados=["#promo"],
+            recomendaciones=[
+                RecomendacionEditorial(
+                    recomendacion="Variar a contenido educativo en REELS.",
+                    tipo="formato",
+                    evidencia=EvidenciaRecomendacion(
+                        num_publicaciones=3,
+                        metrica_usada="reach",
+                        media_ids_referencia=["POST-3", "POST-2", "POST-1"],
+                        detalle="Alcance creciente en los 3 posts.",
+                    ),
+                )
+            ],
+        )
+
+        fake = FakeAnalyzer(analisis=analisis_mock)
+        app = create_app(db_factory=lambda: self.db, analyzer=fake, incluir_imagenes=False)
+        client = TestClient(app)
+
+        payload = {
+            "execution_id": "EXE-0001",
+            "business_profile_id": "BP-001",
+            "iteration": 1,
+            "parsed_request": {
+                "intent": "promocionar",
+                "topic_or_item": "20% de descuento",
+                "period": "este fin de semana",
+                "preferred_format": None,
+                "business_profile_id": "BP-001",
+            },
+            "contexto_previo": {
+                "AG-CTX": {
+                    "status": "ok",
+                    "agent_id": "AG-CTX",
+                    "data": {"nombre": "Café Demo"},
+                }
+            },
+            "correction_payload": None,
+        }
+
+        r = client.post("/v1/memory/analyze", json=payload)
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["agent_id"], "AG-MEM")
+        self.assertIn("data", body)
+        self.assertEqual(body["data"]["execution_id"], "EXE-0001")
+        self.assertEqual(body["data"]["estado_evidencia"], "suficiente")
+        self.assertEqual(body["data"]["total_publicaciones_analizadas"], 3)
+
+    def test_invoke_endpoint_invalid_json_returns_error_contract(self):
+        app = create_app(db_factory=lambda: self.db)
+        client = TestClient(app)
+
+        r = client.post("/v1/memory/analyze", json={"iteration": 1})  # falta execution_id
+        self.assertEqual(r.status_code, 422)
+        body = r.json()
+        self.assertEqual(body["status"], "error")
+        self.assertIn("message", body)
+
+    def test_invoke_endpoint_timeout_returns_504_error_contract(self):
+        _insertar_post(self.db, "POST-1", "2026-11-01T12:00:00+0000", "FEED", "Post 1")
+        fake = FakeAnalyzer(error=IGError("TIMEOUT", "Gemini no respondió a tiempo", retryable=True))
+        app = create_app(db_factory=lambda: self.db, analyzer=fake, incluir_imagenes=False)
+        client = TestClient(app)
+
+        r = client.post("/v1/memory/analyze", json={"execution_id": "EXE-TIMEOUT"})
+        self.assertEqual(r.status_code, 504)
+        body = r.json()
+        self.assertEqual(body["status"], "error")
+        self.assertIn("TIMEOUT", body["message"])
+
+    def test_invoke_endpoint_matches_retail_content_factory_n8n_payload(self):
+        """Verifica compatibilidad exacta con el nodo 'Invocar Agente (HTTP)' de AG-ORQ-Main.json."""
+        _insertar_post(
+            self.db,
+            media_id="POST-RCF-1",
+            fecha="2026-11-28T12:00:00+0000",
+            formato="FEED",
+            caption="Calzado deportivo en oferta #calzado",
+            hashtags=["#calzado"],
+            metricas={"reach": 900, "likes": 45, "total_interactions": 60},
+        )
+        analisis_mock = AnalisisEditorialLLM(
+            estado_evidencia="sin evidencia suficiente",
+            resumen_editorial="Solo 1 publicación reciente registrada.",
+            historial_relevante=[
+                PublicacionAnalizada(
+                    media_id="POST-RCF-1",
+                    fecha="2026-11-28T12:00:00+0000",
+                    tema="Calzado deportivo",
+                    formato="FEED",
+                    resumen_contenido="Oferta de calzado deportivo.",
+                    hashtags=["#calzado"],
+                    metricas_resumen="reach=900, likes=45",
+                )
+            ],
+            temas_a_evitar=[],
+            hashtags_saturados=[],
+            recomendaciones=[],
+        )
+        fake = FakeAnalyzer(analisis=analisis_mock)
+        app = create_app(db_factory=lambda: self.db, analyzer=fake, incluir_imagenes=False)
+        client = TestClient(app)
+
+        # Payload exacto generado por AG-ORQ-Main.json (línea 271) + ORQ-IA-Parser-Guardrail.json
+        n8n_payload = {
+            "execution_id": "EXE-2026-0001",
+            "business_profile_id": "BP-001",
+            "contract_version": "1.0",
+            "texto_original": "Crea una promo de fin de semana con 20% de descuento en calzado deportivo",
+            "parsed_request": {
+                "valido": True,
+                "intencion": "crear_campana_promocional",
+                "objetivo_comercial": "Promoción de fin de semana en calzado deportivo",
+                "producto_o_categoria": "Calzado deportivo",
+                "oferta_o_descuento": "20%",
+                "vigencia": "Fin de semana",
+                "canales_sugeridos": ["whatsapp", "instagram"],
+                "tono": "comercial_persuasivo",
+                "business_profile_id": "BP-001",
+            },
+        }
+
+        r = client.post("/v1/memory/analyze", json=n8n_payload)
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["agent_id"], "AG-MEM")
+        self.assertEqual(body["data"]["execution_id"], "EXE-2026-0001")
+        self.assertEqual(fake.called_with_user_request, n8n_payload["texto_original"])
+
+
+if __name__ == "__main__":
+    unittest.main()

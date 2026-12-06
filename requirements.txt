@@ -1,0 +1,7 @@
+requests>=2.31
+python-dotenv>=1.0   # opcional: carga el archivo .env
+google-genai>=1.0    # cliente oficial de Gemini (salida estructurada + multimodal)
+pydantic>=2.0        # validación de esquemas del contrato AG-ORQ
+pillow>=10.0         # lectura opcional de imágenes locales de publicaciones
+fastapi>=0.115       # servidor HTTP/REST para integración con AG-ORQ
+uvicorn>=0.30        # servidor ASGI para ejecutar ag_mem.api:app
