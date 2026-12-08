@@ -49,11 +49,13 @@ class FakeAnalyzer:
         self.called_with_posts = None
         self.called_with_context_pack = None
         self.called_with_user_request = None
+        self.called_with_correction_payload = None
 
-    def analizar(self, posts, user_request=None, context_pack=None, min_posts=3):
+    def analizar(self, posts, user_request=None, context_pack=None, correction_payload=None, min_posts=3):
         self.called_with_posts = posts
         self.called_with_user_request = user_request
         self.called_with_context_pack = context_pack
+        self.called_with_correction_payload = correction_payload
         if self._error:
             raise self._error
         return self._analisis, {

@@ -199,12 +199,15 @@ def analizar_memoria_editorial(
 
         # 3. Enviar las últimas N publicaciones al agente de IA
         ai = analyzer or GeminiEditorialAnalyzer(incluir_imagenes=incluir_imagenes)
-        analisis, llm_meta = ai.analizar(
-            posts=posts,
-            user_request=solicitud_texto,
-            context_pack=context_pack,
-            min_posts=min_posts,
-        )
+        analizar_kwargs: dict[str, Any] = {
+            "posts": posts,
+            "user_request": solicitud_texto,
+            "context_pack": context_pack,
+            "min_posts": min_posts,
+        }
+        if correction_payload is not None:
+            analizar_kwargs["correction_payload"] = correction_payload
+        analisis, llm_meta = ai.analizar(**analizar_kwargs)
 
         # 4. Verificación determinística anti-alucinación
         analisis, val_warnings = validar_y_sanitizar_analisis(
@@ -320,47 +323,52 @@ def procesar_solicitud_orquestador(
     """
     started_at = bd.ahora()
     db_conn = db or bd.abrir_db()
+    debe_cerrar = db is None
 
     try:
-        req = OrchestratorRequest.model_validate(payload)
-    except ValidationError as e:
-        finished_at = bd.ahora()
-        exec_id = str((payload or {}).get("execution_id") or "UNKNOWN") if isinstance(payload, dict) else "UNKNOWN"
-        primer_err = e.errors()[0]
-        campo = ".".join(str(x) for x in primer_err.get("loc", ()))
-        detalle = f"{campo}: {primer_err['msg']}" if campo else primer_err["msg"]
-        msg = f"Solicitud inválida según contrato AG-ORQ ({detalle})"
-        resp = OrchestratorErrorResponse(status="error", message=msg).model_dump()
-        bd.registrar_ejecucion(
+        try:
+            req = OrchestratorRequest.model_validate(payload)
+        except ValidationError as e:
+            finished_at = bd.ahora()
+            exec_id = str((payload or {}).get("execution_id") or "UNKNOWN") if isinstance(payload, dict) else "UNKNOWN"
+            primer_err = e.errors()[0]
+            campo = ".".join(str(x) for x in primer_err.get("loc", ()))
+            detalle = f"{campo}: {primer_err['msg']}" if campo else primer_err["msg"]
+            msg = f"Solicitud inválida según contrato AG-ORQ ({detalle})"
+            resp = OrchestratorErrorResponse(status="error", message=msg).model_dump()
+            bd.registrar_ejecucion(
+                db_conn,
+                execution_id=exec_id,
+                input_recibido=payload if isinstance(payload, dict) else {"raw": str(payload)},
+                fuentes_consultadas=[],
+                output_generado=None,
+                inicio=started_at,
+                fin=finished_at,
+                agente_siguiente=None,
+                estado="error",
+                error={"code": "INVALID_INPUT", "message": msg, "retryable": False},
+            )
+            db_conn.commit()
+            return resp
+
+        business_profile_id = req.business_profile_id or req.parsed_request.business_profile_id
+        context_pack = req.contexto_previo.get("AG-CTX") if isinstance(req.contexto_previo, dict) else None
+        parsed_dict = req.parsed_request.model_dump(exclude_none=True)
+
+        return analizar_memoria_editorial(
             db_conn,
-            execution_id=exec_id,
-            input_recibido=payload if isinstance(payload, dict) else {"raw": str(payload)},
-            fuentes_consultadas=[],
-            output_generado=None,
-            inicio=started_at,
-            fin=finished_at,
-            agente_siguiente=None,
-            estado="error",
-            error={"code": "INVALID_INPUT", "message": msg, "retryable": False},
+            execution_id=req.execution_id,
+            business_profile_id=business_profile_id,
+            user_request=req.texto_original,
+            parsed_request=parsed_dict,
+            context_pack=context_pack,
+            correction_payload=req.correction_payload,
+            limite=limite,
+            iteration=req.iteration,
+            sincronizar_antes=False,
+            analyzer=analyzer,
+            incluir_imagenes=incluir_imagenes,
         )
-        db_conn.commit()
-        return resp
-
-    business_profile_id = req.business_profile_id or req.parsed_request.business_profile_id
-    context_pack = req.contexto_previo.get("AG-CTX") if isinstance(req.contexto_previo, dict) else None
-    parsed_dict = req.parsed_request.model_dump(exclude_none=True)
-
-    return analizar_memoria_editorial(
-        db_conn,
-        execution_id=req.execution_id,
-        business_profile_id=business_profile_id,
-        user_request=req.texto_original,
-        parsed_request=parsed_dict,
-        context_pack=context_pack,
-        correction_payload=req.correction_payload,
-        limite=limite,
-        iteration=req.iteration,
-        sincronizar_antes=False,
-        analyzer=analyzer,
-        incluir_imagenes=incluir_imagenes,
-    )
+    finally:
+        if debe_cerrar:
+            db_conn.close()

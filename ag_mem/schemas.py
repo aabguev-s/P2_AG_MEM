@@ -1,6 +1,6 @@
 """Esquemas Pydantic v2 para la salida estructurada de IA y el contrato con AG-ORQ."""
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 # ---------- Salida estructurada del agente de IA (Gemini Structured Outputs) ----------
@@ -124,6 +124,29 @@ class OrchestratorRequest(BaseModel):
     parsed_request: ParsedRequest = Field(default_factory=ParsedRequest)
     contexto_previo: dict[str, Any] = Field(default_factory=dict)
     correction_payload: Optional[dict[str, Any]] = None
+
+    @field_validator("execution_id")
+    @classmethod
+    def _validar_execution_id_no_vacio(cls, v: str) -> str:
+        limpio = v.strip()
+        if not limpio:
+            raise ValueError("execution_id no puede estar vacío")
+        return limpio
+
+    @field_validator("iteration", mode="before")
+    @classmethod
+    def _normalizar_iteration(cls, v: Any) -> Any:
+        return 1 if v is None else v
+
+    @field_validator("parsed_request", mode="before")
+    @classmethod
+    def _normalizar_parsed_request(cls, v: Any) -> Any:
+        return {} if v is None else v
+
+    @field_validator("contexto_previo", mode="before")
+    @classmethod
+    def _normalizar_contexto_previo(cls, v: Any) -> Any:
+        return {} if v is None else v
 
 
 class OrchestratorSuccessResponse(BaseModel):

@@ -196,6 +196,89 @@ class TestAGMemAPI(unittest.TestCase):
         self.assertEqual(body["data"]["execution_id"], "EXE-2026-0001")
         self.assertEqual(fake.called_with_user_request, n8n_payload["texto_original"])
 
+    def test_health_endpoint_returns_503_when_db_unavailable(self):
+        def broken_db():
+            raise RuntimeError("sqlite locked")
+
+        app = create_app(db_factory=broken_db)
+        client = TestClient(app)
+
+        r = client.get("/health")
+        self.assertEqual(r.status_code, 503)
+        body = r.json()
+        self.assertEqual(body["status"], "error")
+        self.assertIn("Base de datos no disponible", body["message"])
+
+    def test_invoke_endpoint_empty_db_returns_200_sin_evidencia(self):
+        fake = FakeAnalyzer(error=AssertionError("No debe invocar al LLM sin publicaciones"))
+        app = create_app(db_factory=lambda: self.db, analyzer=fake, incluir_imagenes=False)
+        client = TestClient(app)
+
+        r = client.post("/v1/memory/analyze", json={"execution_id": "EXE-EMPTY"})
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["agent_id"], "AG-MEM")
+        self.assertEqual(body["data"]["estado_evidencia"], "sin evidencia suficiente")
+        self.assertEqual(body["data"]["total_publicaciones_analizadas"], 0)
+
+    def test_invoke_endpoint_accepts_null_optional_fields_and_correction_payload(self):
+        _insertar_post(self.db, "POST-CORR", "2026-11-28T12:00:00+0000", "FEED", "Post corr")
+        analisis_mock = AnalisisEditorialLLM(
+            estado_evidencia="sin evidencia suficiente",
+            resumen_editorial="1 publicación.",
+            historial_relevante=[
+                PublicacionAnalizada(
+                    media_id="POST-CORR",
+                    fecha="2026-11-28T12:00:00+0000",
+                    tema="General",
+                    formato="FEED",
+                    resumen_contenido="Post corr",
+                    hashtags=[],
+                    metricas_resumen="sin evidencia suficiente",
+                )
+            ],
+            temas_a_evitar=[],
+            hashtags_saturados=[],
+            recomendaciones=[],
+        )
+        fake = FakeAnalyzer(analisis=analisis_mock)
+        app = create_app(db_factory=lambda: self.db, analyzer=fake, incluir_imagenes=False)
+        client = TestClient(app)
+
+        payload = {
+            "execution_id": "EXE-CORR-1",
+            "iteration": None,
+            "parsed_request": None,
+            "contexto_previo": None,
+            "correction_payload": {"observacion": "Evitar repetir tono promocional"},
+        }
+        r = client.post("/v1/memory/analyze", json=payload)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(fake.called_with_correction_payload, payload["correction_payload"])
+
+    def test_invoke_endpoint_error_status_codes_400_500_422(self):
+        _insertar_post(self.db, "POST-ERR", "2026-11-01T12:00:00+0000", "FEED", "Post err")
+
+        # 400 INVALID_INPUT
+        fake_400 = FakeAnalyzer(error=IGError("INVALID_INPUT", "Falta GEMINI_API_KEY"))
+        client_400 = TestClient(create_app(db_factory=lambda: self.db, analyzer=fake_400, incluir_imagenes=False))
+        r400 = client_400.post("/v1/memory/analyze", json={"execution_id": "EXE-400"})
+        self.assertEqual(r400.status_code, 400)
+        self.assertEqual(r400.json()["status"], "error")
+
+        # 500 LLM_ERROR
+        fake_500 = FakeAnalyzer(error=IGError("LLM_ERROR", "Fallo en Gemini"))
+        client_500 = TestClient(create_app(db_factory=lambda: self.db, analyzer=fake_500, incluir_imagenes=False))
+        r500 = client_500.post("/v1/memory/analyze", json={"execution_id": "EXE-500"})
+        self.assertEqual(r500.status_code, 500)
+        self.assertEqual(r500.json()["status"], "error")
+
+        # 422 whitespace execution_id
+        r422 = client_500.post("/v1/memory/analyze", json={"execution_id": "   "})
+        self.assertEqual(r422.status_code, 422)
+        self.assertEqual(r422.json()["status"], "error")
+
 
 if __name__ == "__main__":
     unittest.main()
