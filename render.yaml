@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: ag-mem
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: IG_ACCESS_TOKEN
+        sync: false
+      - key: IG_USER_ID
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: IG_GRAPH_VERSION
+        value: v25.0
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: AGMEM_POST_LIMIT
+        value: "5"
+      - key: AGMEM_MIN_POSTS
+        value: "3"
+      - key: AGMEM_LLM_TIMEOUT
+        value: "22"

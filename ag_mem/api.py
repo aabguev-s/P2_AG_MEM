@@ -1,8 +1,9 @@
 """Servidor HTTP FastAPI de AG-MEM para integración con el Orquestador (AG-ORQ).
 
-Expone los dos endpoints requeridos por la Guía de Integración de AG-ORQ:
-- POST /v1/memory/analyze  (endpoint_invoke)
-- GET  /health             (endpoint_health)
+Expone los endpoints requeridos por el Contrato v1.0 de AG-ORQ:
+- POST /v1/memory/analyze   (endpoint_invoke — Paso 2: Memoria Histórica)
+- POST /v1/memory/register  (cierre post-publicación — Sección 02 tras AG-PUB)
+- GET  /health              (endpoint_health)
 
 Ejecución:
     uvicorn ag_mem.api:app --host 0.0.0.0 --port 8000
@@ -21,18 +22,23 @@ from fastapi.responses import JSONResponse
 from .config import AGENT_ID
 from .db import abrir_db
 from .errors import limpiar_token
-from .pipeline import procesar_solicitud_orquestador
+from .pipeline import procesar_registro_publicacion, procesar_solicitud_orquestador
 from .schemas import (
+    ContractError,
     OrchestratorErrorResponse,
     OrchestratorRequest,
     OrchestratorSuccessResponse,
+    PostPublicationRegisterRequest,
 )
 
 
-def _status_code_para_error(message: str) -> int:
-    if message.startswith("[TIMEOUT]"):
+def _status_code_para_error(res: dict[str, Any]) -> int:
+    err = res.get("error") or {}
+    code = err.get("code") if isinstance(err, dict) else None
+    message = str(res.get("message", ""))
+    if code == "TIMEOUT" or message.startswith("[TIMEOUT]"):
         return 504
-    if message.startswith("[INVALID_INPUT]"):
+    if code == "INVALID_INPUT" or message.startswith("[INVALID_INPUT]"):
         return 400
     return 500
 
@@ -47,7 +53,7 @@ def create_app(
     app = FastAPI(
         title="AG-MEM — Agente de Memoria Editorial y Desempeño",
         version="1.0.0",
-        description="Endpoints oficiales de AG-MEM (Paso 2) para integración con AG-ORQ.",
+        description="Endpoints oficiales de AG-MEM (Contrato v1.0) para integración con AG-ORQ.",
     )
 
     get_db = db_factory or abrir_db
@@ -61,19 +67,40 @@ def create_app(
             detalle = f"{loc}: {primer.get('msg', 'inválido')}" if loc else primer.get("msg", "inválido")
         else:
             detalle = "JSON de solicitud inválido"
+        msg = f"Solicitud inválida según contrato AG-ORQ ({detalle})"
         body = OrchestratorErrorResponse(
-            status="error",
-            message=f"Solicitud inválida según contrato AG-ORQ ({detalle})",
+            status="failed",
+            agent_id=AGENT_ID,
+            message=msg,
+            error=ContractError(code="INVALID_INPUT", message=msg, retryable=False),
         ).model_dump()
         return JSONResponse(status_code=422, content=body)
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(_request: Request, exc: Exception):
+        msg = f"Error interno no controlado en AG-MEM: {limpiar_token(str(exc))}"
         body = OrchestratorErrorResponse(
-            status="error",
-            message=f"Error interno no controlado en AG-MEM: {limpiar_token(str(exc))}",
+            status="failed",
+            agent_id=AGENT_ID,
+            message=msg,
+            error=ContractError(code="INTERNAL_ERROR", message=msg, retryable=False),
         ).model_dump()
         return JSONResponse(status_code=500, content=body)
+
+    @app.get("/", tags=["Operaciones"])
+    def root():
+        """Endpoint raíz para health-check de plataformas PaaS (e.g. Hugging Face Spaces)."""
+        return {
+            "service": "AG-MEM",
+            "version": "1.0.0",
+            "status": "ok",
+            "endpoints": {
+                "health": "/health",
+                "docs": "/docs",
+                "analyze": "/v1/memory/analyze",
+                "register": "/v1/memory/register",
+            },
+        }
 
     @app.get("/health", tags=["Operaciones"])
     def health_check():
@@ -83,9 +110,12 @@ def create_app(
             db = get_db()
             db.execute("SELECT 1").fetchone()
         except Exception as exc:
+            msg = f"Base de datos no disponible: {limpiar_token(str(exc))}"
             body = OrchestratorErrorResponse(
-                status="error",
-                message=f"Base de datos no disponible: {limpiar_token(str(exc))}",
+                status="failed",
+                agent_id=AGENT_ID,
+                message=msg,
+                error=ContractError(code="INTERNAL_ERROR", message=msg, retryable=True),
             ).model_dump()
             return JSONResponse(status_code=503, content=body)
         finally:
@@ -112,7 +142,7 @@ def create_app(
         },
     )
     def invoke_memory_analyze(req: OrchestratorRequest):
-        """endpoint_invoke: ejecuta el Paso 2 (Memoria Histórica) bajo el contrato oficial de AG-ORQ."""
+        """endpoint_invoke: ejecuta el Paso 2 (Memoria Histórica) bajo el Contrato v1.0 de AG-ORQ."""
         db = get_db()
         try:
             res = procesar_solicitud_orquestador(
@@ -125,8 +155,37 @@ def create_app(
             if db_factory is None:
                 db.close()
 
-        if res.get("status") == "error":
-            code = _status_code_para_error(str(res.get("message", "")))
+        if res.get("status") == "failed":
+            code = _status_code_para_error(res)
+            return JSONResponse(status_code=code, content=res)
+
+        return JSONResponse(status_code=200, content=res)
+
+    @app.post(
+        "/v1/memory/register",
+        tags=["Orquestador"],
+        response_model=OrchestratorSuccessResponse,
+        responses={
+            400: {"model": OrchestratorErrorResponse},
+            422: {"model": OrchestratorErrorResponse},
+            500: {"model": OrchestratorErrorResponse},
+        },
+    )
+    def register_post_publication(req: PostPublicationRegisterRequest):
+        """Cierre post-publicación (Sección 02): registra la publicación creada por AG-PUB."""
+        db = get_db()
+        try:
+            res = procesar_registro_publicacion(
+                req.model_dump(),
+                db=db,
+                descargar_imagen=incluir_imagenes,
+            )
+        finally:
+            if db_factory is None:
+                db.close()
+
+        if res.get("status") == "failed":
+            code = _status_code_para_error(res)
             return JSONResponse(status_code=code, content=res)
 
         return JSONResponse(status_code=200, content=res)
