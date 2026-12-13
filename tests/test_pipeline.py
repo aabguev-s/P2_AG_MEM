@@ -8,7 +8,11 @@ from ag_mem import db as bd
 from ag_mem.ai_analyzer import GeminiEditorialAnalyzer, validar_y_sanitizar_analisis
 from ag_mem.config import LLM_TIMEOUT_SECONDS
 from ag_mem.errors import IGError
-from ag_mem.pipeline import analizar_memoria_editorial, procesar_solicitud_orquestador
+from ag_mem.pipeline import (
+    analizar_memoria_editorial,
+    procesar_registro_publicacion,
+    procesar_solicitud_orquestador,
+)
 from ag_mem.schemas import (
     AnalisisEditorialLLM,
     EvidenciaRecomendacion,
@@ -81,16 +85,22 @@ class TestAGMemPipeline(unittest.TestCase):
         res = analizar_memoria_editorial(self.db, execution_id="EXE-0001", analyzer=fake)
 
         OrchestratorSuccessResponse.model_validate(res)
-        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["status"], "completed")
         self.assertEqual(res["agent_id"], "AG-MEM")
-        self.assertEqual(res["data"]["estado_evidencia"], "sin evidencia suficiente")
-        self.assertEqual(res["data"]["total_publicaciones_analizadas"], 0)
-        self.assertEqual(res["data"]["historial_relevante"], [])
+        self.assertEqual(res["execution_id"], "EXE-0001")
+        self.assertEqual(res["output"], res["data"])
+        self.assertEqual(res["output"]["estado_evidencia"], "sin evidencia suficiente")
+        self.assertEqual(res["output"]["total_publicaciones_analizadas"], 0)
+        self.assertEqual(res["output"]["historial_relevante"], [])
+        self.assertNotIn("data_sources", res["output"])
+        self.assertNotIn("warnings", res["output"])
+        self.assertIsInstance(res["data_sources"], list)
+        self.assertGreaterEqual(len(res["warnings"]), 1)
         self.assertIsNone(fake.called_with_posts)
 
         trace = self.db.execute("SELECT * FROM ejecuciones_log WHERE execution_id='EXE-0001'").fetchone()
         self.assertIsNotNone(trace)
-        self.assertEqual(trace["estado"], "ok")
+        self.assertEqual(trace["estado"], "completed")
         self.assertEqual(trace["agente_siguiente"], "AG-EST")
 
     def test_five_posts_with_metrics_full_ag_orq_contract_and_theme_persistence(self):
@@ -167,16 +177,20 @@ class TestAGMemPipeline(unittest.TestCase):
         res = procesar_solicitud_orquestador(req_payload, db=self.db, analyzer=fake)
 
         OrchestratorSuccessResponse.model_validate(res)
-        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["status"], "completed")
         self.assertEqual(res["agent_id"], "AG-MEM")
+        self.assertEqual(res["execution_id"], "EXE-0007")
         self.assertEqual(len(fake.called_with_posts), 5)
         self.assertEqual(fake.called_with_context_pack, req_payload["contexto_previo"]["AG-CTX"])
         self.assertIn("promocionar", fake.called_with_user_request)
-        self.assertEqual(res["data"]["total_publicaciones_analizadas"], 5)
-        self.assertEqual(res["data"]["estado_evidencia"], "suficiente")
-        self.assertEqual(len(res["data"]["historial_relevante"]), 5)
-        self.assertTrue(any(ds["source"] == "agmem.publicaciones" for ds in res["data"]["data_sources"]))
-        self.assertTrue(any(ds["source"] == "agmem.metricas" for ds in res["data"]["data_sources"]))
+        self.assertEqual(res["output"], res["data"])
+        self.assertEqual(res["output"]["total_publicaciones_analizadas"], 5)
+        self.assertEqual(res["output"]["estado_evidencia"], "suficiente")
+        self.assertEqual(len(res["output"]["historial_relevante"]), 5)
+        self.assertNotIn("data_sources", res["output"])
+        self.assertNotIn("warnings", res["output"])
+        self.assertTrue(any(ds["source"] == "agmem.publicaciones" for ds in res["data_sources"]))
+        self.assertTrue(any(ds["source"] == "agmem.metricas" for ds in res["data_sources"]))
 
         # Verificar persistencia del tema en SQLite
         row = self.db.execute("SELECT tema FROM publicaciones WHERE media_id='M-6'").fetchone()
@@ -233,7 +247,7 @@ class TestAGMemPipeline(unittest.TestCase):
     def test_invalid_orchestrator_request_returns_error_contract(self):
         res = procesar_solicitud_orquestador({"iteration": 1}, db=self.db)  # falta execution_id
         OrchestratorErrorResponse.model_validate(res)
-        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["status"], "failed")
         self.assertIn("execution_id", res["message"])
 
     def test_llm_error_is_wrapped_in_error_contract_and_logged(self):
@@ -242,11 +256,44 @@ class TestAGMemPipeline(unittest.TestCase):
         res = analizar_memoria_editorial(self.db, execution_id="EXE-ERR-1", analyzer=fake)
 
         OrchestratorErrorResponse.model_validate(res)
-        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["status"], "failed")
         self.assertIn("Quota exceeded", res["message"])
+        self.assertEqual(res["error"]["code"], "LLM_ERROR")
 
         trace = self.db.execute("SELECT * FROM ejecuciones_log WHERE execution_id='EXE-ERR-1'").fetchone()
-        self.assertEqual(trace["estado"], "error")
+        self.assertEqual(trace["estado"], "failed")
+
+    def test_post_publication_register_persists_and_confirms(self):
+        payload = {
+            "execution_id": "EXE-PUB-01",
+            "business_profile_id": "BP-001",
+            "input": {
+                "media_id": "18999999999999999",
+                "permalink": "https://www.instagram.com/p/C999999/",
+                "caption": "Nuevo lanzamiento #novedad #marca",
+                "formato": "REELS",
+                "tema": "Lanzamiento de producto",
+                "fecha": "2026-12-11T15:00:00+00:00",
+            },
+        }
+        res = procesar_registro_publicacion(payload, db=self.db, descargar_imagen=False)
+        OrchestratorSuccessResponse.model_validate(res)
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["execution_id"], "EXE-PUB-01")
+        self.assertTrue(res["output"]["registro_confirmado"])
+        self.assertEqual(res["output"], res["data"])
+        self.assertEqual(res["output"]["media_id"], "18999999999999999")
+        self.assertEqual(res["data_sources"][0]["source"], "agmem.publicaciones")
+
+        row = self.db.execute(
+            "SELECT * FROM publicaciones WHERE media_id='18999999999999999'"
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["execution_id"], "EXE-PUB-01")
+        self.assertEqual(row["origen"], "contrato")
+        self.assertEqual(row["enlace"], "https://www.instagram.com/p/C999999/")
+        self.assertEqual(row["tema"], "Lanzamiento de producto")
+        self.assertEqual(json.loads(row["hashtags"]), ["#marca", "#novedad"])
 
     def test_multimodal_payload_attaches_local_image(self):
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:

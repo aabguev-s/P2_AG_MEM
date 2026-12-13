@@ -98,15 +98,23 @@ def upsert_sincronizada(db, d):
 
 def upsert_contrato(db, d):
     """Registro que llega por el contrato (vía Orquestador). Vincula execution_id."""
+    params = {"tema": None, **d}
     db.execute(
-        """INSERT INTO publicaciones(media_id, execution_id, origen, fecha, formato, caption,
+        """INSERT INTO publicaciones(media_id, execution_id, origen, fecha, tema, formato, caption,
                                      hashtags, enlace, imagen_url, imagen_local, ultima_sync)
-           VALUES(:media_id,:execution_id,'contrato',:fecha,:formato,:caption,:hashtags,:enlace,
+           VALUES(:media_id,:execution_id,'contrato',:fecha,:tema,:formato,:caption,:hashtags,:enlace,
                   :imagen_url,:imagen_local,:ultima_sync)
            ON CONFLICT(media_id) DO UPDATE SET
-             execution_id=excluded.execution_id, origen='contrato', enlace=excluded.enlace,
+             execution_id=excluded.execution_id,
+             origen='contrato',
+             tema=COALESCE(excluded.tema, publicaciones.tema),
+             formato=COALESCE(excluded.formato, publicaciones.formato),
+             caption=COALESCE(excluded.caption, publicaciones.caption),
+             hashtags=COALESCE(excluded.hashtags, publicaciones.hashtags),
+             enlace=COALESCE(excluded.enlace, publicaciones.enlace),
              imagen_url=COALESCE(excluded.imagen_url, publicaciones.imagen_url),
-             imagen_local=COALESCE(excluded.imagen_local, publicaciones.imagen_local)""", d)
+             imagen_local=COALESCE(excluded.imagen_local, publicaciones.imagen_local),
+             ultima_sync=excluded.ultima_sync""", params)
 
 
 def guardar_metricas(db, media_id, met):

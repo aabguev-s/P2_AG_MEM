@@ -60,7 +60,7 @@ def main(argv=None):
                 incluir_imagenes=not a.sin_imagenes,
             )
             _imprimir(res)
-            if res.get("status") == "error":
+            if res.get("status") in ("error", "failed"):
                 sys.exit(1)
             return
         c = InstagramClient()

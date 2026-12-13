@@ -17,12 +17,14 @@ from .config import (
 from .errors import IGError, limpiar_token
 from .queries import publicaciones_recientes
 from .schemas import (
+    ContractError,
     DataSource,
     OrchestratorErrorResponse,
     OrchestratorRequest,
     OrchestratorSuccessResponse,
+    PostPublicationRegisterRequest,
 )
-from .sync import sincronizar
+from .sync import registrar_publicacion, sincronizar
 
 
 def _construir_data_sources(
@@ -109,9 +111,9 @@ def analizar_memoria_editorial(
        un análisis editorial estructurado.
     4. Valida determinísticamente la salida (anti-alucinación y control de evidencia).
     5. Persiste los temas inferidos en `publicaciones.tema` y la traza en `ejecuciones_log`.
-    6. Devuelve la respuesta lista para AG-ORQ:
-       - Éxito: {"status": "ok", "agent_id": "AG-MEM", "data": {...}}
-       - Error: {"status": "error", "message": "..."}
+    6. Devuelve la respuesta lista para AG-ORQ (Contrato v1.0):
+       - Éxito: {"status": "completed", "agent_id": "AG-MEM", "execution_id": ..., "output": {...}, "data": {...}, "data_sources": [...], "warnings": [...], ...}
+       - Error: {"status": "failed", "agent_id": "AG-MEM", "message": "...", "error": {...}, "data_sources": [...], "warnings": [...]}
     """
     started_at = bd.ahora()
     solicitud_texto = user_request or _resumir_parsed_request(parsed_request)
@@ -150,7 +152,7 @@ def analizar_memoria_editorial(
             warnings.append("No existen publicaciones registradas en AG-MEM todavía.")
             data_sources = _construir_data_sources(posts, sync_sources=sync_sources)
             finished_at = bd.ahora()
-            data = {
+            output_payload = {
                 "execution_id": execution_id,
                 "estado_evidencia": "sin evidencia suficiente",
                 "total_publicaciones_analizadas": 0,
@@ -170,15 +172,19 @@ def analizar_memoria_editorial(
                         },
                     }
                 ],
-                "data_sources": data_sources,
-                "warnings": warnings,
                 "started_at": started_at,
                 "finished_at": finished_at,
             }
             resp = OrchestratorSuccessResponse(
-                status="ok",
+                status="completed",
                 agent_id=AGENT_ID,
-                data=data,
+                execution_id=execution_id,
+                output=output_payload,
+                data=output_payload,
+                data_sources=data_sources,
+                warnings=warnings,
+                started_at=started_at,
+                finished_at=finished_at,
             ).model_dump()
             bd.registrar_ejecucion(
                 db,
@@ -188,11 +194,11 @@ def analizar_memoria_editorial(
                 user_request=solicitud_texto,
                 input_recibido=input_resumen,
                 fuentes_consultadas=data_sources,
-                output_generado=data,
+                output_generado=output_payload,
                 inicio=started_at,
                 fin=finished_at,
                 agente_siguiente=NEXT_AGENT_ID,
-                estado="ok",
+                estado="completed",
             )
             db.commit()
             return resp
@@ -221,21 +227,25 @@ def analizar_memoria_editorial(
         }
         bd.actualizar_temas(db, temas_por_id)
 
-        # 6. Empaquetar respuesta en formato oficial AG-ORQ
+        # 6. Empaquetar respuesta en formato oficial AG-ORQ (Contrato v1.0)
         data_sources = _construir_data_sources(posts, sync_sources=sync_sources, llm_meta=llm_meta)
         finished_at = bd.ahora()
-        data = analisis.model_dump()
-        data["execution_id"] = execution_id
-        data["total_publicaciones_analizadas"] = len(posts)
-        data["data_sources"] = data_sources
-        data["warnings"] = warnings
-        data["started_at"] = started_at
-        data["finished_at"] = finished_at
+        output_payload = analisis.model_dump()
+        output_payload["execution_id"] = execution_id
+        output_payload["total_publicaciones_analizadas"] = len(posts)
+        output_payload["started_at"] = started_at
+        output_payload["finished_at"] = finished_at
 
         resp = OrchestratorSuccessResponse(
-            status="ok",
+            status="completed",
             agent_id=AGENT_ID,
-            data=data,
+            execution_id=execution_id,
+            output=output_payload,
+            data=output_payload,
+            data_sources=data_sources,
+            warnings=warnings,
+            started_at=started_at,
+            finished_at=finished_at,
         ).model_dump()
 
         bd.registrar_ejecucion(
@@ -246,11 +256,11 @@ def analizar_memoria_editorial(
             user_request=solicitud_texto,
             input_recibido=input_resumen,
             fuentes_consultadas=data_sources,
-            output_generado=data,
+            output_generado=output_payload,
             inicio=started_at,
             fin=finished_at,
             agente_siguiente=NEXT_AGENT_ID,
-            estado="ok",
+            estado="completed",
         )
         db.commit()
         return resp
@@ -258,10 +268,15 @@ def analizar_memoria_editorial(
     except IGError as e:
         finished_at = bd.ahora()
         msg_limpio = limpiar_token(e.message)
-        err_dict = {"code": e.code, "message": msg_limpio, "retryable": e.retryable}
+        err_obj = ContractError(code=e.code, message=msg_limpio, retryable=e.retryable)
+        ds = _construir_data_sources([], sync_sources=sync_sources)
         resp = OrchestratorErrorResponse(
-            status="error",
+            status="failed",
+            agent_id=AGENT_ID,
             message=f"[{e.code}] {msg_limpio}",
+            error=err_obj,
+            data_sources=ds,
+            warnings=warnings,
         ).model_dump()
         bd.registrar_ejecucion(
             db,
@@ -270,13 +285,13 @@ def analizar_memoria_editorial(
             business_profile_id=business_profile_id,
             user_request=solicitud_texto,
             input_recibido=input_resumen,
-            fuentes_consultadas=_construir_data_sources([], sync_sources=sync_sources),
+            fuentes_consultadas=ds,
             output_generado=None,
             inicio=started_at,
             fin=finished_at,
             agente_siguiente=None,
-            estado="error",
-            error=err_dict,
+            estado="failed",
+            error=err_obj.model_dump(),
         )
         db.commit()
         return resp
@@ -284,10 +299,15 @@ def analizar_memoria_editorial(
     except Exception as e:
         finished_at = bd.ahora()
         msg_limpio = limpiar_token(str(e))
-        err_dict = {"code": "INTERNAL_ERROR", "message": msg_limpio, "retryable": False}
+        err_obj = ContractError(code="INTERNAL_ERROR", message=msg_limpio, retryable=False)
+        ds = _construir_data_sources([], sync_sources=sync_sources)
         resp = OrchestratorErrorResponse(
-            status="error",
+            status="failed",
+            agent_id=AGENT_ID,
             message=f"Error interno en AG-MEM: {msg_limpio}",
+            error=err_obj,
+            data_sources=ds,
+            warnings=warnings,
         ).model_dump()
         bd.registrar_ejecucion(
             db,
@@ -296,13 +316,13 @@ def analizar_memoria_editorial(
             business_profile_id=business_profile_id,
             user_request=solicitud_texto,
             input_recibido=input_resumen,
-            fuentes_consultadas=_construir_data_sources([], sync_sources=sync_sources),
+            fuentes_consultadas=ds,
             output_generado=None,
             inicio=started_at,
             fin=finished_at,
             agente_siguiente=None,
-            estado="error",
-            error=err_dict,
+            estado="failed",
+            error=err_obj.model_dump(),
         )
         db.commit()
         return resp
@@ -316,7 +336,7 @@ def procesar_solicitud_orquestador(
     analyzer=None,
     incluir_imagenes: bool = True,
 ) -> dict[str, Any]:
-    """Punto de entrada estándar para el JSON enviado por AG-ORQ (Guía de Integración).
+    """Punto de entrada estándar para el JSON enviado por AG-ORQ (Contrato v1.0).
 
     Nota SLA (< 30 000 ms): nunca ejecuta sincronización síncrona con Instagram Graph API
     durante esta llamada; lee únicamente el historial persistido en SQLite.
@@ -335,7 +355,13 @@ def procesar_solicitud_orquestador(
             campo = ".".join(str(x) for x in primer_err.get("loc", ()))
             detalle = f"{campo}: {primer_err['msg']}" if campo else primer_err["msg"]
             msg = f"Solicitud inválida según contrato AG-ORQ ({detalle})"
-            resp = OrchestratorErrorResponse(status="error", message=msg).model_dump()
+            err_obj = ContractError(code="INVALID_INPUT", message=msg, retryable=False)
+            resp = OrchestratorErrorResponse(
+                status="failed",
+                agent_id=AGENT_ID,
+                message=msg,
+                error=err_obj,
+            ).model_dump()
             bd.registrar_ejecucion(
                 db_conn,
                 execution_id=exec_id,
@@ -345,8 +371,8 @@ def procesar_solicitud_orquestador(
                 inicio=started_at,
                 fin=finished_at,
                 agente_siguiente=None,
-                estado="error",
-                error={"code": "INVALID_INPUT", "message": msg, "retryable": False},
+                estado="failed",
+                error=err_obj.model_dump(),
             )
             db_conn.commit()
             return resp
@@ -369,6 +395,139 @@ def procesar_solicitud_orquestador(
             analyzer=analyzer,
             incluir_imagenes=incluir_imagenes,
         )
+    finally:
+        if debe_cerrar:
+            db_conn.close()
+
+
+def procesar_registro_publicacion(
+    payload: dict[str, Any],
+    *,
+    db=None,
+    descargar_imagen: bool = True,
+    http=None,
+) -> dict[str, Any]:
+    """Cierre post-publicación (Sección 02): registra lo publicado por AG-PUB en AG-MEM."""
+    started_at = bd.ahora()
+    db_conn = db or bd.abrir_db()
+    debe_cerrar = db is None
+
+    try:
+        try:
+            req = PostPublicationRegisterRequest.model_validate(payload)
+        except ValidationError as e:
+            finished_at = bd.ahora()
+            exec_id = str((payload or {}).get("execution_id") or "UNKNOWN") if isinstance(payload, dict) else "UNKNOWN"
+            primer_err = e.errors()[0]
+            campo = ".".join(str(x) for x in primer_err.get("loc", ()))
+            detalle = f"{campo}: {primer_err['msg']}" if campo else primer_err["msg"]
+            msg = f"Solicitud inválida de cierre post-publicación ({detalle})"
+            err_obj = ContractError(code="INVALID_INPUT", message=msg, retryable=False)
+            resp = OrchestratorErrorResponse(
+                status="failed",
+                agent_id=AGENT_ID,
+                message=msg,
+                error=err_obj,
+            ).model_dump()
+            bd.registrar_ejecucion(
+                db_conn,
+                execution_id=exec_id,
+                input_recibido=payload if isinstance(payload, dict) else {"raw": str(payload)},
+                fuentes_consultadas=[],
+                output_generado=None,
+                inicio=started_at,
+                fin=finished_at,
+                agente_siguiente=None,
+                estado="failed",
+                error=err_obj.model_dump(),
+            )
+            db_conn.commit()
+            return resp
+
+        warnings: list[str] = []
+        try:
+            registro = registrar_publicacion(
+                db_conn,
+                execution_id=req.execution_id,
+                media_id=req.media_id,
+                enlace=req.permalink,
+                caption=req.caption,
+                formato=req.formato,
+                fecha=req.fecha,
+                asset_url=req.asset_url,
+                tema=req.tema,
+                hashtags=req.hashtags,
+                descargar_imagen=descargar_imagen,
+                http=http,
+            )
+            if req.asset_url and descargar_imagen and not registro.get("imagen_local"):
+                warnings.append(
+                    f"No se pudo descargar copia local de la imagen para media_id={req.media_id}; se guardó la URL."
+                )
+
+            data_sources = [DataSource(source="agmem.publicaciones", ref=req.media_id).model_dump()]
+            finished_at = bd.ahora()
+            output_payload = {
+                **registro,
+                "started_at": started_at,
+                "finished_at": finished_at,
+            }
+            resp = OrchestratorSuccessResponse(
+                status="completed",
+                agent_id=AGENT_ID,
+                execution_id=req.execution_id,
+                output=output_payload,
+                data=output_payload,
+                data_sources=data_sources,
+                warnings=warnings,
+                started_at=started_at,
+                finished_at=finished_at,
+            ).model_dump()
+
+            bd.registrar_ejecucion(
+                db_conn,
+                execution_id=req.execution_id,
+                iteration=req.iteration,
+                business_profile_id=req.business_profile_id,
+                user_request=f"post_publication_register:{req.media_id}",
+                input_recibido=req.model_dump(exclude_none=True),
+                fuentes_consultadas=data_sources,
+                output_generado=output_payload,
+                inicio=started_at,
+                fin=finished_at,
+                agente_siguiente=None,
+                estado="completed",
+            )
+            db_conn.commit()
+            return resp
+        except Exception as e:
+            finished_at = bd.ahora()
+            msg_limpio = limpiar_token(str(e))
+            err_obj = ContractError(code="INTERNAL_ERROR", message=msg_limpio, retryable=False)
+            resp = OrchestratorErrorResponse(
+                status="failed",
+                agent_id=AGENT_ID,
+                message=f"Error al registrar publicación en AG-MEM: {msg_limpio}",
+                error=err_obj,
+                warnings=warnings,
+            ).model_dump()
+            bd.registrar_ejecucion(
+                db_conn,
+                execution_id=req.execution_id,
+                iteration=req.iteration,
+                business_profile_id=req.business_profile_id,
+                user_request=f"post_publication_register:{req.media_id}",
+                input_recibido=req.model_dump(exclude_none=True),
+                fuentes_consultadas=[],
+                output_generado=None,
+                inicio=started_at,
+                fin=finished_at,
+                agente_siguiente=None,
+                estado="failed",
+                error=err_obj.model_dump(),
+            )
+            db_conn.commit()
+            return resp
     finally:
         if debe_cerrar:
             db_conn.close()

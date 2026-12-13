@@ -1,6 +1,6 @@
 """Esquemas Pydantic v2 para la salida estructurada de IA y el contrato con AG-ORQ."""
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 # ---------- Salida estructurada del agente de IA (Gemini Structured Outputs) ----------
@@ -77,7 +77,14 @@ class DataSource(BaseModel):
 
 
 class ContractError(BaseModel):
-    code: Literal["TIMEOUT", "INVALID_INPUT", "DATA_NOT_FOUND", "LLM_ERROR", "EXTERNAL_API_ERROR"]
+    code: Literal[
+        "TIMEOUT",
+        "INVALID_INPUT",
+        "DATA_NOT_FOUND",
+        "LLM_ERROR",
+        "EXTERNAL_API_ERROR",
+        "INTERNAL_ERROR",
+    ]
     message: str
     retryable: bool = False
 
@@ -111,8 +118,8 @@ class ParsedRequest(BaseModel):
 class OrchestratorRequest(BaseModel):
     """Solicitud entrante enviada por AG-ORQ a AG-MEM (Paso 2).
 
-    Compatible con el payload actual de AG-ORQ-Main.json (contract_version, texto_original,
-    parsed_request) y con la Guía de Integración (iteration, contexto_previo, correction_payload).
+    Acepta `parsed_request` y `contexto_previo` tanto dentro de `input` (Contrato v1.0)
+    como en la raíz del payload (compatibilidad directa con AG-ORQ-Main.json).
     """
     model_config = ConfigDict(extra="allow")
 
@@ -121,9 +128,33 @@ class OrchestratorRequest(BaseModel):
     contract_version: Optional[str] = "1.0"
     texto_original: Optional[str] = None
     iteration: int = Field(default=1, ge=1)
+    input: Optional[dict[str, Any]] = None
     parsed_request: ParsedRequest = Field(default_factory=ParsedRequest)
     contexto_previo: dict[str, Any] = Field(default_factory=dict)
     correction_payload: Optional[dict[str, Any]] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _extraer_campos_desde_input(cls, data: Any) -> Any:
+        """Promueve campos desde `input` (Contrato v1.0) si no vienen en la raíz."""
+        if not isinstance(data, dict):
+            return data
+        inp = data.get("input")
+        if not isinstance(inp, dict):
+            return data
+
+        merged = dict(data)
+        if not merged.get("parsed_request") and inp.get("parsed_request") is not None:
+            merged["parsed_request"] = inp["parsed_request"]
+        if not merged.get("contexto_previo") and inp.get("contexto_previo") is not None:
+            merged["contexto_previo"] = inp["contexto_previo"]
+        if not merged.get("texto_original") and inp.get("texto_original") is not None:
+            merged["texto_original"] = inp["texto_original"]
+        if not merged.get("business_profile_id") and inp.get("business_profile_id") is not None:
+            merged["business_profile_id"] = inp["business_profile_id"]
+        if merged.get("correction_payload") is None and inp.get("correction_payload") is not None:
+            merged["correction_payload"] = inp["correction_payload"]
+        return merged
 
     @field_validator("execution_id")
     @classmethod
@@ -149,17 +180,112 @@ class OrchestratorRequest(BaseModel):
         return {} if v is None else v
 
 
+class PostPublicationRegisterRequest(BaseModel):
+    """Solicitud de cierre post-publicación enviada por AG-ORQ tras AG-PUB (Sección 02).
+
+    Acepta los campos de la publicación tanto dentro de `input` (Contrato v1.0)
+    como directamente en la raíz del JSON.
+    """
+    model_config = ConfigDict(extra="allow")
+
+    execution_id: str = Field(..., min_length=1)
+    business_profile_id: Optional[str] = None
+    contract_version: Optional[str] = "1.0"
+    iteration: int = Field(default=1, ge=1)
+    input: Optional[dict[str, Any]] = None
+
+    media_id: str = Field(..., min_length=1)
+    permalink: Optional[str] = None
+    caption: Optional[str] = None
+    formato: Optional[str] = None
+    tema: Optional[str] = None
+    fecha: Optional[str] = None
+    hashtags: Optional[list[str]] = None
+    asset_url: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _extraer_y_normalizar_campos(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        merged = dict(data)
+        inp = merged.get("input")
+        if isinstance(inp, dict):
+            for key in (
+                "business_profile_id",
+                "media_id",
+                "permalink",
+                "enlace",
+                "caption",
+                "formato",
+                "format",
+                "media_type",
+                "media_product_type",
+                "tema",
+                "topic",
+                "fecha",
+                "published_at",
+                "timestamp",
+                "hashtags",
+                "asset_url",
+                "media_url",
+                "image_url",
+            ):
+                if merged.get(key) is None and inp.get(key) is not None:
+                    merged[key] = inp[key]
+
+        # Normalizar alias frecuentes de AG-PUB / Meta / AG-ORQ
+        if merged.get("permalink") is None and merged.get("enlace") is not None:
+            merged["permalink"] = merged["enlace"]
+        if merged.get("formato") is None:
+            merged["formato"] = (
+                merged.get("format")
+                or merged.get("media_product_type")
+                or merged.get("media_type")
+            )
+        if merged.get("tema") is None and merged.get("topic") is not None:
+            merged["tema"] = merged["topic"]
+        if merged.get("fecha") is None:
+            merged["fecha"] = merged.get("published_at") or merged.get("timestamp")
+        if merged.get("asset_url") is None:
+            merged["asset_url"] = merged.get("media_url") or merged.get("image_url")
+        return merged
+
+    @field_validator("execution_id", "media_id")
+    @classmethod
+    def _validar_id_no_vacio(cls, v: str) -> str:
+        limpio = v.strip()
+        if not limpio:
+            raise ValueError("el campo no puede estar vacío")
+        return limpio
+
+    @field_validator("iteration", mode="before")
+    @classmethod
+    def _normalizar_iteration(cls, v: Any) -> Any:
+        return 1 if v is None else v
+
+
 class OrchestratorSuccessResponse(BaseModel):
-    """Respuesta exitosa estándar devuelta por AG-MEM a AG-ORQ (HTTP 200, status='ok')."""
-    status: Literal["ok"] = "ok"
+    """Respuesta exitosa estándar devuelta por AG-MEM a AG-ORQ (Contrato v1.0, status='completed')."""
+    status: Literal["completed"] = "completed"
     agent_id: str = "AG-MEM"
+    execution_id: Optional[str] = None
+    output: dict[str, Any]
     data: dict[str, Any]
+    data_sources: list[DataSource] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
 
 
 class OrchestratorErrorResponse(BaseModel):
-    """Respuesta de error interno controlado devuelta por AG-MEM a AG-ORQ (status='error')."""
-    status: Literal["error"] = "error"
+    """Respuesta de error controlado devuelta por AG-MEM a AG-ORQ (Contrato v1.0, status='failed')."""
+    status: Literal["failed"] = "failed"
+    agent_id: str = "AG-MEM"
     message: str
+    error: Optional[ContractError] = None
+    data_sources: list[DataSource] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 OrchestratorResponse = OrchestratorSuccessResponse | OrchestratorErrorResponse

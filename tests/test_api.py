@@ -107,12 +107,85 @@ class TestAGMemAPI(unittest.TestCase):
         r = client.post("/v1/memory/analyze", json=payload)
         self.assertEqual(r.status_code, 200)
         body = r.json()
-        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["status"], "completed")
         self.assertEqual(body["agent_id"], "AG-MEM")
+        self.assertEqual(body["execution_id"], "EXE-0001")
+        self.assertIn("output", body)
         self.assertIn("data", body)
-        self.assertEqual(body["data"]["execution_id"], "EXE-0001")
-        self.assertEqual(body["data"]["estado_evidencia"], "suficiente")
-        self.assertEqual(body["data"]["total_publicaciones_analizadas"], 3)
+        self.assertEqual(body["output"], body["data"])
+        self.assertIn("data_sources", body)
+        self.assertIn("warnings", body)
+        self.assertNotIn("data_sources", body["output"])
+        self.assertNotIn("warnings", body["output"])
+        self.assertEqual(body["output"]["execution_id"], "EXE-0001")
+        self.assertEqual(body["output"]["estado_evidencia"], "suficiente")
+        self.assertEqual(body["output"]["total_publicaciones_analizadas"], 3)
+
+    def test_invoke_endpoint_accepts_parsed_request_and_contexto_previo_inside_input(self):
+        """Verifica que /v1/memory/analyze acepte parsed_request y contexto_previo dentro de input (Contrato v1.0)."""
+        _insertar_post(
+            self.db,
+            media_id="POST-INP-1",
+            fecha="2026-11-28T12:00:00+0000",
+            formato="REELS",
+            caption="Video de producto #demo",
+            hashtags=["#demo"],
+            metricas={"reach": 1200, "likes": 80, "total_interactions": 110},
+        )
+        analisis_mock = AnalisisEditorialLLM(
+            estado_evidencia="sin evidencia suficiente",
+            resumen_editorial="1 publicación en formato REELS.",
+            historial_relevante=[
+                PublicacionAnalizada(
+                    media_id="POST-INP-1",
+                    fecha="2026-11-28T12:00:00+0000",
+                    tema="Demo de producto",
+                    formato="REELS",
+                    resumen_contenido="Video de producto.",
+                    hashtags=["#demo"],
+                    metricas_resumen="reach=1200, total_interactions=110",
+                )
+            ],
+            temas_a_evitar=[],
+            hashtags_saturados=[],
+            recomendaciones=[],
+        )
+        fake = FakeAnalyzer(analisis=analisis_mock)
+        app = create_app(db_factory=lambda: self.db, analyzer=fake, incluir_imagenes=False)
+        client = TestClient(app)
+
+        payload_v1 = {
+            "execution_id": "EXE-V1-INPUT",
+            "business_profile_id": "BP-001",
+            "contract_version": "1.0",
+            "iteration": 1,
+            "input": {
+                "texto_original": "Promoción navideña en tienda",
+                "parsed_request": {
+                    "intent": "promocionar",
+                    "topic_or_item": "campaña navideña",
+                    "period": "diciembre",
+                    "business_profile_id": "BP-001",
+                },
+                "contexto_previo": {
+                    "AG-CTX": {
+                        "status": "completed",
+                        "agent_id": "AG-CTX",
+                        "output": {"nombre": "Tienda Demo"},
+                    }
+                },
+                "correction_payload": {"nota": "Mantener tono cercano"},
+            },
+        }
+
+        r = client.post("/v1/memory/analyze", json=payload_v1)
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["status"], "completed")
+        self.assertEqual(body["execution_id"], "EXE-V1-INPUT")
+        self.assertEqual(fake.called_with_user_request, "Promoción navideña en tienda")
+        self.assertEqual(fake.called_with_context_pack, payload_v1["input"]["contexto_previo"]["AG-CTX"])
+        self.assertEqual(fake.called_with_correction_payload, {"nota": "Mantener tono cercano"})
 
     def test_invoke_endpoint_invalid_json_returns_error_contract(self):
         app = create_app(db_factory=lambda: self.db)
@@ -121,7 +194,7 @@ class TestAGMemAPI(unittest.TestCase):
         r = client.post("/v1/memory/analyze", json={"iteration": 1})  # falta execution_id
         self.assertEqual(r.status_code, 422)
         body = r.json()
-        self.assertEqual(body["status"], "error")
+        self.assertEqual(body["status"], "failed")
         self.assertIn("message", body)
 
     def test_invoke_endpoint_timeout_returns_504_error_contract(self):
@@ -133,7 +206,7 @@ class TestAGMemAPI(unittest.TestCase):
         r = client.post("/v1/memory/analyze", json={"execution_id": "EXE-TIMEOUT"})
         self.assertEqual(r.status_code, 504)
         body = r.json()
-        self.assertEqual(body["status"], "error")
+        self.assertEqual(body["status"], "failed")
         self.assertIn("TIMEOUT", body["message"])
 
     def test_invoke_endpoint_matches_retail_content_factory_n8n_payload(self):
@@ -191,8 +264,9 @@ class TestAGMemAPI(unittest.TestCase):
         r = client.post("/v1/memory/analyze", json=n8n_payload)
         self.assertEqual(r.status_code, 200)
         body = r.json()
-        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["status"], "completed")
         self.assertEqual(body["agent_id"], "AG-MEM")
+        self.assertEqual(body["output"]["execution_id"], "EXE-2026-0001")
         self.assertEqual(body["data"]["execution_id"], "EXE-2026-0001")
         self.assertEqual(fake.called_with_user_request, n8n_payload["texto_original"])
 
@@ -206,7 +280,7 @@ class TestAGMemAPI(unittest.TestCase):
         r = client.get("/health")
         self.assertEqual(r.status_code, 503)
         body = r.json()
-        self.assertEqual(body["status"], "error")
+        self.assertEqual(body["status"], "failed")
         self.assertIn("Base de datos no disponible", body["message"])
 
     def test_invoke_endpoint_empty_db_returns_200_sin_evidencia(self):
@@ -217,10 +291,13 @@ class TestAGMemAPI(unittest.TestCase):
         r = client.post("/v1/memory/analyze", json={"execution_id": "EXE-EMPTY"})
         self.assertEqual(r.status_code, 200)
         body = r.json()
-        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["status"], "completed")
         self.assertEqual(body["agent_id"], "AG-MEM")
-        self.assertEqual(body["data"]["estado_evidencia"], "sin evidencia suficiente")
+        self.assertEqual(body["output"]["estado_evidencia"], "sin evidencia suficiente")
+        self.assertEqual(body["output"]["total_publicaciones_analizadas"], 0)
         self.assertEqual(body["data"]["total_publicaciones_analizadas"], 0)
+        self.assertIsInstance(body["data_sources"], list)
+        self.assertIsInstance(body["warnings"], list)
 
     def test_invoke_endpoint_accepts_null_optional_fields_and_correction_payload(self):
         _insertar_post(self.db, "POST-CORR", "2026-11-28T12:00:00+0000", "FEED", "Post corr")
@@ -265,19 +342,70 @@ class TestAGMemAPI(unittest.TestCase):
         client_400 = TestClient(create_app(db_factory=lambda: self.db, analyzer=fake_400, incluir_imagenes=False))
         r400 = client_400.post("/v1/memory/analyze", json={"execution_id": "EXE-400"})
         self.assertEqual(r400.status_code, 400)
-        self.assertEqual(r400.json()["status"], "error")
+        self.assertEqual(r400.json()["status"], "failed")
 
         # 500 LLM_ERROR
         fake_500 = FakeAnalyzer(error=IGError("LLM_ERROR", "Fallo en Gemini"))
         client_500 = TestClient(create_app(db_factory=lambda: self.db, analyzer=fake_500, incluir_imagenes=False))
         r500 = client_500.post("/v1/memory/analyze", json={"execution_id": "EXE-500"})
         self.assertEqual(r500.status_code, 500)
-        self.assertEqual(r500.json()["status"], "error")
+        self.assertEqual(r500.json()["status"], "failed")
 
         # 422 whitespace execution_id
         r422 = client_500.post("/v1/memory/analyze", json={"execution_id": "   "})
         self.assertEqual(r422.status_code, 422)
-        self.assertEqual(r422.json()["status"], "error")
+        self.assertEqual(r422.json()["status"], "failed")
+
+    def test_register_post_publication_endpoint_inside_input_and_root(self):
+        app = create_app(db_factory=lambda: self.db, incluir_imagenes=False)
+        client = TestClient(app)
+
+        # 1. Payload Contrato v1.0 con datos dentro de `input`
+        payload_input = {
+            "execution_id": "EXE-CLOSE-1",
+            "business_profile_id": "BP-001",
+            "contract_version": "1.0",
+            "input": {
+                "media_id": "18111111111111111",
+                "permalink": "https://www.instagram.com/p/C111111/",
+                "caption": "Promo publicada #oferta #verano",
+                "formato": "FEED",
+                "tema": "Promoción verano",
+                "fecha": "2026-12-11T16:00:00+00:00",
+            },
+        }
+        r1 = client.post("/v1/memory/register", json=payload_input)
+        self.assertEqual(r1.status_code, 200)
+        b1 = r1.json()
+        self.assertEqual(b1["status"], "completed")
+        self.assertEqual(b1["agent_id"], "AG-MEM")
+        self.assertEqual(b1["execution_id"], "EXE-CLOSE-1")
+        self.assertTrue(b1["output"]["registro_confirmado"])
+        self.assertTrue(b1["data"]["registro_confirmado"])
+        self.assertEqual(b1["output"]["media_id"], "18111111111111111")
+        self.assertEqual(b1["output"]["permalink"], "https://www.instagram.com/p/C111111/")
+        self.assertEqual(b1["data_sources"][0]["source"], "agmem.publicaciones")
+        self.assertEqual(b1["warnings"], [])
+
+        # 2. Payload plano en la raíz
+        payload_root = {
+            "execution_id": "EXE-CLOSE-2",
+            "media_id": "18222222222222222",
+            "permalink": "https://www.instagram.com/reel/C222222/",
+            "caption": "Reel de lanzamiento #reel",
+            "media_product_type": "REELS",
+        }
+        r2 = client.post("/v1/memory/register", json=payload_root)
+        self.assertEqual(r2.status_code, 200)
+        b2 = r2.json()
+        self.assertEqual(b2["status"], "completed")
+        self.assertTrue(b2["output"]["registro_confirmado"])
+        self.assertEqual(b2["output"]["formato"], "REELS")
+
+        # 3. Validación 422 si falta media_id
+        r3 = client.post("/v1/memory/register", json={"execution_id": "EXE-CLOSE-ERR"})
+        self.assertEqual(r3.status_code, 422)
+        self.assertEqual(r3.json()["status"], "failed")
 
 
 if __name__ == "__main__":

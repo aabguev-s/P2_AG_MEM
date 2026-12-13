@@ -51,8 +51,9 @@ def sincronizar(cliente, db, dias=30, max_media=200, execution_id=None, descarga
     return res
 
 
-def registrar_publicacion(db, execution_id, media_id, enlace, caption=None, formato=None,
-                          fecha=None, asset_url=None, descargar_imagen=True, http=None):
+def registrar_publicacion(db, execution_id, media_id, enlace=None, caption=None, formato=None,
+                          fecha=None, asset_url=None, tema=None, hashtags=None,
+                          descargar_imagen=True, http=None):
     """Registro post-publicación del contrato (AG-PUB → Orquestador → AG-MEM).
     asset_url es la imagen que se publicó; se guarda para que el registro tenga imagen
     aunque la sincronización aún no haya corrido."""
@@ -60,10 +61,36 @@ def registrar_publicacion(db, execution_id, media_id, enlace, caption=None, form
     if asset_url and descargar_imagen:
         kwargs = {"http": http} if http else {}
         local = guardar_imagen(media_id, asset_url, **kwargs)
+    tags_extraidos = set(bd.extraer_hashtags(caption))
+    if hashtags:
+        for h in hashtags:
+            limpio = str(h).strip().lower()
+            if limpio:
+                tags_extraidos.add(limpio if limpio.startswith("#") else f"#{limpio}")
+    hashtags_finales = sorted(tags_extraidos)
+    fecha_final = fecha or bd.ahora()
     bd.upsert_contrato(db, {
-        "media_id": media_id, "execution_id": execution_id, "fecha": fecha or bd.ahora(),
-        "formato": formato, "caption": caption,
-        "hashtags": json.dumps(bd.extraer_hashtags(caption)), "enlace": enlace,
-        "imagen_url": asset_url, "imagen_local": local, "ultima_sync": bd.ahora()})
+        "media_id": media_id,
+        "execution_id": execution_id,
+        "fecha": fecha_final,
+        "tema": tema,
+        "formato": formato,
+        "caption": caption,
+        "hashtags": json.dumps(hashtags_finales, ensure_ascii=False),
+        "enlace": enlace,
+        "imagen_url": asset_url,
+        "imagen_local": local,
+        "ultima_sync": bd.ahora(),
+    })
     db.commit()
-    return {"registro_confirmado": True, "media_id": media_id, "execution_id": execution_id}
+    return {
+        "registro_confirmado": True,
+        "media_id": media_id,
+        "execution_id": execution_id,
+        "permalink": enlace,
+        "fecha": fecha_final,
+        "formato": formato,
+        "tema": tema,
+        "hashtags": hashtags_finales,
+        "imagen_local": local,
+    }
